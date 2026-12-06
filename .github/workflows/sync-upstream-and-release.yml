@@ -1,0 +1,102 @@
+name: Sync Upstream and Release APK
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (default: upstream-sync-<short-sha>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Sync with upstream igawa6/peanuts-native
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/igawa6/peanuts-native.git || true
+          git fetch upstream main
+          BASE=$(git merge-base HEAD upstream/main)
+          UP=$(git rev-parse upstream/main)
+          if [ "$BASE" = "$UP" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream/main ($UP)."
+            exit 0
+          fi
+          git merge --no-edit upstream/main
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java 17 and Python 3.12
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b1f521c00 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK and NDK
+        if: steps.sync.outputs.changed == 'true'
+        uses: android-actions/setup-android@d544f1af1971d2971b68eb76689811d2515002ec # v3
+
+      - name: Install NDK 27.1.12297006
+        if: steps.sync.outputs.changed == 'true'
+        run: sdkmanager "ndk;27.1.12297006" "cmake;3.22.1"
+
+      - name: Fetch stage binaries from latest upstream APK
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/up-apk /tmp/stage/lib /tmp/stage/python
+          gh release download -R igawa6/peanuts-native -p "*.apk" -D /tmp/up-apk --clobber
+          APK=$(ls /tmp/up-apk/*.apk | head -1)
+          python3 - <<'PY' "$APK"
+          import sys, zipfile, pathlib
+          apk = pathlib.Path(sys.argv[1])
+          stage = pathlib.Path('/tmp/stage')
+          with zipfile.ZipFile(apk) as z:
+              for n in z.namelist():
+                  if n.startswith('lib/arm64-v8a/') and n.endswith('.so'):
+                      (stage / 'lib' / pathlib.Path(n).name).write_bytes(z.read(n))
+              pyz = stage / 'python.zip'
+              pyz.write_bytes(z.read('assets/pack/python.zip'))
+          with zipfile.ZipFile(pyz) as z:
+              z.extractall(stage / 'python')
+          pyz.unlink()
+          PY
+
+      - name: Build APK
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          cd android/app
+          chmod +x gradlew
+          ./gradlew -PnxApp=peanuts -PnxGenericHost=true -PnxNdkVersion=27.1.12297006 -PnxPackStage=/tmp/stage apk --no-daemon
+
+      - name: Create GitHub Release
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v-sync-${{ steps.sync.outputs.short_sha }}"
+          fi
+          gh release create "$TAG" android/app/out/nxnative-android-peanuts.apk \
+            --title "Peanuts Native ($TAG) - MatePad 12X & MediaTek" \
+            --notes "Automated upstream sync from igawa6/peanuts-native with Huawei MatePad 12X (Android 12 / Maleoon) and MediaTek (Mali / Immortalis) support." \
+            --prerelease
