@@ -216,7 +216,7 @@ void vka_mem_mark_gpu_write(uint64_t addr, uint64_t len) {
     uint64_t vka_exec_cur_fence(void);
     uint64_t f = vka_exec_cur_fence();
     uint64_t lo = addr & ~4095ull, hi = (addr + len + 4095ull) & ~4095ull;
-    if (hi - lo > (64ull << 20)) hi = lo + (64ull << 20);
+    if (hi - lo > (4ull << 20)) return;
     pthread_mutex_lock(&g_gpuw_mu);
     for (int i = 0; i < g_ngpuw; i++) {
         if (g_gpuw[i].fence == f && g_gpuw[i].lo <= hi && lo <= g_gpuw[i].hi) {
