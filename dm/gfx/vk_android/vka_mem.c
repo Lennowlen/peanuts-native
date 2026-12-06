@@ -44,8 +44,8 @@
 
 static void fb_placed(uintptr_t lo, uintptr_t hi);           // File-backed pools (below): a placement took [lo, hi) from the file
 static void fb_gone(uintptr_t lo, uintptr_t hi, int back);   // a pool's range finalized (back 1: its pieces go back to anonymous memory) or released (0: dropped)
-typedef struct { uintptr_t lo, hi; VkDeviceMemory mem; VkBuffer buf; VkDeviceAddress bda; int refs, fd_alias;
-                 VkDeviceSize boff; } seg_t;   // PEANUTS: boff, the offset of lo in buf: 0 in the table; a lookup's answer for a segment with holes is the part between two holes (lookup)
+typedef struct { uintptr_t lo, hi; VkDeviceMemory mem; VkBuffer buf; VkDeviceAddress bda; int refs, fd_alias, shadow_idx;
+                 void *shadow; VkDeviceSize boff; } seg_t;   // PEANUTS: boff, the offset of lo in buf: 0 in the table; a lookup's answer for a segment with holes is the part between two holes (lookup)
 static seg_t *g_sg; static int g_nsg, g_sgcap;   // sorted by lo, disjoint
 // Bumped (under g_rw for writing) whenever a segment comes or goes: the replay's per-thread lookup cache (vka_addr, vka_addr_run) holds while it stands
 static _Atomic uint64_t g_sg_gen = 1;
@@ -113,7 +113,169 @@ static void swap_nomark_begin(void);
 enum { NHIST = 64 };
 static struct { uintptr_t lo, hi; uint64_t end; void *by; } g_swhist[NHIST]; static unsigned g_nswhist; static void *g_sw_by;
 static void fault_explain(void *addr);
-static void swap_hooks_once(void) { dm_fault_hook_register(swap_fault); dm_guest_write_prep_register(swap_prep); dm_fault_explain_register(fault_explain); }
+// ---------- Shadow-buffer dirty-page sync (fallback when neither placed maps nor exported alias works) ----------
+enum { MAX_SHADOW = 512 };
+typedef struct {
+    _Atomic uintptr_t lo, hi;
+    uint8_t *shadow;
+    _Atomic uint64_t *dirty_bm;
+    uint64_t *writable_bm;
+    size_t n_pages, bm_words;
+    pthread_mutex_t sync_mu;
+} shadow_seg_t;
+static shadow_seg_t g_sh[MAX_SHADOW];
+static _Atomic int g_nsh;
+static pthread_mutex_t g_sh_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int shadow_fault(void *addr, int is_write, void *uc) {
+    (void)uc;
+    if (!is_write) return 0;
+    uintptr_t a = (uintptr_t)addr;
+    int n = atomic_load_explicit(&g_nsh, memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        uintptr_t lo = atomic_load_explicit(&g_sh[i].lo, memory_order_acquire);
+        uintptr_t hi = atomic_load_explicit(&g_sh[i].hi, memory_order_acquire);
+        if (lo < hi && a >= lo && a < hi) {
+            size_t pg = (a - lo) >> 12;
+            if (!(g_sh[i].writable_bm[pg >> 6] >> (pg & 63) & 1)) return 0;
+            atomic_fetch_or_explicit(&g_sh[i].dirty_bm[pg >> 6], 1ull << (pg & 63), memory_order_release);
+            mprotect((void *)(a & ~(uintptr_t)4095), 4096, PROT_READ | PROT_WRITE);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void shadow_prep(void *addr, size_t len) {
+    if (!len || !V.shadow_mem) return;
+    uintptr_t a = (uintptr_t)addr, b = a + len;
+    int n = atomic_load_explicit(&g_nsh, memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        uintptr_t lo = atomic_load_explicit(&g_sh[i].lo, memory_order_acquire);
+        uintptr_t hi = atomic_load_explicit(&g_sh[i].hi, memory_order_acquire);
+        if (lo >= hi || b <= lo || a >= hi) continue;
+        uintptr_t s = a > lo ? a : lo, e = b < hi ? b : hi;
+        size_t p0 = (s - lo) >> 12, p1 = (e - 1 - lo) >> 12;
+        for (size_t pg = p0; pg <= p1; pg++) {
+            if (g_sh[i].writable_bm[pg >> 6] >> (pg & 63) & 1) {
+                atomic_fetch_or_explicit(&g_sh[i].dirty_bm[pg >> 6], 1ull << (pg & 63), memory_order_release);
+                mprotect((void *)(lo + (pg << 12)), 4096, PROT_READ | PROT_WRITE);
+            }
+        }
+    }
+}
+
+void vka_mem_sync_gpu(void) {
+    if (!V.shadow_mem) return;
+    int n = atomic_load_explicit(&g_nsh, memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        uintptr_t lo = atomic_load_explicit(&g_sh[i].lo, memory_order_acquire);
+        uintptr_t hi = atomic_load_explicit(&g_sh[i].hi, memory_order_acquire);
+        if (lo >= hi) continue;
+        pthread_mutex_lock(&g_sh[i].sync_mu);
+        lo = atomic_load_explicit(&g_sh[i].lo, memory_order_relaxed);
+        hi = atomic_load_explicit(&g_sh[i].hi, memory_order_relaxed);
+        if (lo < hi) {
+            for (size_t w = 0; w < g_sh[i].bm_words; w++) {
+                uint64_t bits = atomic_exchange_explicit(&g_sh[i].dirty_bm[w], 0, memory_order_acq_rel);
+                while (bits) {
+                    int b = __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    size_t pg = w * 64 + (size_t)b;
+                    if (pg < g_sh[i].n_pages) {
+                        uintptr_t paddr = lo + (pg << 12);
+                        mprotect((void *)paddr, 4096, PROT_READ);
+                        memcpy(g_sh[i].shadow + (pg << 12), (const void *)paddr, 4096);
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_sh[i].sync_mu);
+    }
+}
+
+static int shadow_any_dirty(int idx, uintptr_t addr, size_t len) {
+    if (idx < 0 || idx >= MAX_SHADOW || !len) return 1;
+    uintptr_t lo = atomic_load_explicit(&g_sh[idx].lo, memory_order_acquire);
+    uintptr_t hi = atomic_load_explicit(&g_sh[idx].hi, memory_order_acquire);
+    if (lo >= hi || addr < lo || addr + len > hi) return 1;
+    size_t p0 = (addr - lo) >> 12, p1 = (addr + len - 1 - lo) >> 12;
+    for (size_t pg = p0; pg <= p1; pg++)
+        if (atomic_load_explicit(&g_sh[idx].dirty_bm[pg >> 6], memory_order_acquire) >> (pg & 63) & 1) return 1;
+    return 0;
+}
+
+enum { MAX_GPUW = 512 };
+typedef struct { uint64_t lo, hi, fence; } gpuw_t;
+static gpuw_t g_gpuw[MAX_GPUW];
+static int g_ngpuw;
+static pthread_mutex_t g_gpuw_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void vka_mem_mark_gpu_write(uint64_t addr, uint64_t len) {
+    if (!V.shadow_mem || !len) return;
+    uint64_t vka_exec_cur_fence(void);
+    uint64_t f = vka_exec_cur_fence();
+    uint64_t lo = addr & ~4095ull, hi = (addr + len + 4095ull) & ~4095ull;
+    if (hi - lo > (64ull << 20)) hi = lo + (64ull << 20);
+    pthread_mutex_lock(&g_gpuw_mu);
+    for (int i = 0; i < g_ngpuw; i++) {
+        if (g_gpuw[i].fence == f && g_gpuw[i].lo <= hi && lo <= g_gpuw[i].hi) {
+            if (lo < g_gpuw[i].lo) g_gpuw[i].lo = lo;
+            if (hi > g_gpuw[i].hi) g_gpuw[i].hi = hi;
+            pthread_mutex_unlock(&g_gpuw_mu);
+            return;
+        }
+    }
+    if (g_ngpuw < MAX_GPUW) g_gpuw[g_ngpuw++] = (gpuw_t){lo, hi, f};
+    pthread_mutex_unlock(&g_gpuw_mu);
+}
+
+void vka_mem_sync_cpu(uint64_t done_fence) {
+    if (!V.shadow_mem) return;
+    gpuw_t todo[MAX_GPUW]; int ntodo = 0;
+    pthread_mutex_lock(&g_gpuw_mu);
+    int keep = 0;
+    for (int i = 0; i < g_ngpuw; i++) {
+        if (g_gpuw[i].fence <= done_fence) todo[ntodo++] = g_gpuw[i];
+        else g_gpuw[keep++] = g_gpuw[i];
+    }
+    g_ngpuw = keep;
+    pthread_mutex_unlock(&g_gpuw_mu);
+    if (!ntodo) return;
+    int n = atomic_load_explicit(&g_nsh, memory_order_acquire);
+    for (int t = 0; t < ntodo; t++) {
+        for (int i = 0; i < n; i++) {
+            uintptr_t lo = atomic_load_explicit(&g_sh[i].lo, memory_order_acquire);
+            uintptr_t hi = atomic_load_explicit(&g_sh[i].hi, memory_order_acquire);
+            if (lo >= hi || todo[t].hi <= lo || todo[t].lo >= hi) continue;
+            pthread_mutex_lock(&g_sh[i].sync_mu);
+            lo = atomic_load_explicit(&g_sh[i].lo, memory_order_relaxed);
+            hi = atomic_load_explicit(&g_sh[i].hi, memory_order_relaxed);
+            if (lo < hi) {
+                uintptr_t s = (uintptr_t)todo[t].lo > lo ? (uintptr_t)todo[t].lo : lo;
+                uintptr_t e = (uintptr_t)todo[t].hi < hi ? (uintptr_t)todo[t].hi : hi;
+                if (s < e) {
+                    size_t p0 = (s - lo) >> 12, p1 = (e - 1 - lo) >> 12;
+                    for (size_t pg = p0; pg <= p1; pg++) {
+                        if (!(g_sh[i].writable_bm[pg >> 6] >> (pg & 63) & 1)) continue;
+                        if (atomic_load_explicit(&g_sh[i].dirty_bm[pg >> 6], memory_order_acquire) >> (pg & 63) & 1) continue;
+                        uintptr_t paddr = lo + (pg << 12);
+                        mprotect((void *)paddr, 4096, PROT_READ | PROT_WRITE);
+                        memcpy((void *)paddr, g_sh[i].shadow + (pg << 12), 4096);
+                        mprotect((void *)paddr, 4096, PROT_READ);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_sh[i].sync_mu);
+        }
+    }
+}
+
+static void swap_hooks_once(void) {
+    dm_fault_hook_register(swap_fault); dm_fault_hook_register(shadow_fault);
+    dm_guest_write_prep_register(swap_prep); dm_guest_write_prep_register(shadow_prep);
+    dm_fault_explain_register(fault_explain);
+}
 static void swap_hooks(void) { static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&o, swap_hooks_once); }   // (every caller returns after they are in)
 static __attribute__((noinline)) void swap_begin(uintptr_t lo, uintptr_t hi) {
     swap_hooks();
@@ -451,7 +613,7 @@ static void prefault(uintptr_t lo, uintptr_t hi) {
 // there), as if a value the GPU writes and the game polls for never arrives (2026-11-13; open)
 static void fd_alias_gpu_probe(void) {
     static int done; if (done) return; done = 1;
-    const size_t n = 65536, nw = n / 4; vka_fd_memory ex; VkResult r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, &ex);
+    const size_t n = 65536, nw = n / 4; vka_fd_memory ex; VkResult r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, V.fd_alias, &ex);
     if (r) { VLOG("exported alias GPU probe: no allocation (%d)", r); return; }
     volatile uint32_t *al = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, ex.fd, 0);
     VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE; volatile uint32_t *sp = NULL; VkCommandPool cp = VK_NULL_HANDLE; VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fe = VK_NULL_HANDLE;
@@ -504,11 +666,11 @@ static void fd_alias_gpu_probe(void) {
 static uint64_t g_ph[6], g_ph_n;
 static __thread uint64_t t_place_bytes, t_pend_ns;   // this thread's bytes placed and time in pend_wait (mtl_pool_add's attribution: other threads place while it waits)
 static int place(uintptr_t lo, uintptr_t hi, VkDeviceSize *grow) {
-    VkDeviceSize n = hi - lo; seg_t s = {lo, hi, .refs = 1}; VkResult r; uint64_t p0 = mono_ns(), p1, p2, p3, p4, p5;
+    VkDeviceSize n = hi - lo; seg_t s = {lo, hi, .refs = 1, .shadow_idx = -1}; VkResult r; uint64_t p0 = mono_ns(), p1, p2, p3, p4, p5;
     vka_fd_memory exported = {.fd = -1};
     if (V.fd_alias) {
         fd_alias_gpu_probe();
-        r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, &exported);
+        r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, V.fd_alias, &exported);
         if (r) { VRED("pool memory %#lx+%#llx: exported allocation %d", (unsigned long)lo, (unsigned long long)n, r); return 0; }
         s.buf = exported.buf; s.mem = exported.mem; s.fd_alias = 1;
     } else {
@@ -518,7 +680,7 @@ static int place(uintptr_t lo, uintptr_t hi, VkDeviceSize *grow) {
             VRED("pool memory %#lx+%#llx: the buffer takes types %#x, not the guest type %u", (unsigned long)lo, (unsigned long long)n, mr.memoryTypeBits, V.guest_type);
             vk.vkDestroyBuffer(V.dev, s.buf, NULL); return 0;
         }
-        if (mr.size > n && !V.placed_range) { if (grow) *grow = mr.size; vk.vkDestroyBuffer(V.dev, s.buf, NULL); return 0; }   // a whole-memory map would cover bytes past the range
+        if (mr.size > n && !V.placed_range && !V.shadow_mem) { if (grow) *grow = mr.size; vk.vkDestroyBuffer(V.dev, s.buf, NULL); return 0; }   // a whole-memory map would cover bytes past the range
         VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = V.bda ? &af : NULL, .allocationSize = mr.size, .memoryTypeIndex = V.guest_type};
         if ((r = vk.vkAllocateMemory(V.dev, &ai, NULL, &s.mem))) {
@@ -531,6 +693,57 @@ static int place(uintptr_t lo, uintptr_t hi, VkDeviceSize *grow) {
     nvn_dirty_hold((const void *)lo, n);   // (see the note above prot_known; released after swap_end)
     prun pr[MAXRUN]; int npr = prot_runs(lo, hi, pr, MAXRUN), exact = prot_known(pr, &npr, lo, hi);
     p2 = mono_ns(); g_ph[1] += p2 - p1; p1 = p2;
+    if (V.shadow_mem && !V.fd_alias) {
+        void *sp = NULL;
+        if ((r = vk.vkMapMemory(V.dev, s.mem, 0, VK_WHOLE_SIZE, 0, &sp)) || !sp) {
+            nvn_dirty_unhold();
+            VRED("shadow pool memory %#lx+%#llx: vkMapMemory %d", (unsigned long)lo, (unsigned long long)n, r);
+            vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0;
+        }
+        size_t npg = (size_t)(n >> 12), bmw = (npg + 63) / 64;
+        uint64_t *wbm = calloc(bmw ? bmw : 1, 8);
+        _Atomic uint64_t *dbm = calloc(bmw ? bmw : 1, 8);
+        int idx = -1;
+        pthread_mutex_lock(&g_sh_alloc_mu);
+        for (int i = 0; i < MAX_SHADOW; i++) {
+            if (atomic_load_explicit(&g_sh[i].lo, memory_order_relaxed) == 0 && atomic_load_explicit(&g_sh[i].hi, memory_order_relaxed) == 0 && !g_sh[i].shadow) {
+                idx = i;
+                if (i >= atomic_load_explicit(&g_nsh, memory_order_relaxed)) atomic_store_explicit(&g_nsh, i + 1, memory_order_release);
+                break;
+            }
+        }
+        if (idx >= 0) {
+            for (int i = 0; i < npr; i++) if (pr[i].prot > 0 && (pr[i].prot & PROT_WRITE)) {
+                size_t p0_ = (pr[i].lo - lo) >> 12, p1_ = (pr[i].hi - 1 - lo) >> 12;
+                for (size_t pg = p0_; pg <= p1_ && pg < npg; pg++) wbm[pg >> 6] |= 1ull << (pg & 63);
+            }
+            pthread_mutex_init(&g_sh[idx].sync_mu, NULL);
+            g_sh[idx].shadow = (uint8_t *)sp;
+            g_sh[idx].dirty_bm = dbm;
+            g_sh[idx].writable_bm = wbm;
+            g_sh[idx].n_pages = npg;
+            g_sh[idx].bm_words = bmw;
+            atomic_store_explicit(&g_sh[idx].hi, hi, memory_order_relaxed);
+            atomic_store_explicit(&g_sh[idx].lo, lo, memory_order_release);
+            prot_readonly(pr, npr);
+        }
+        pthread_mutex_unlock(&g_sh_alloc_mu);
+        if (idx < 0) {
+            free(wbm); free((void *)dbm); vk.vkUnmapMemory(V.dev, s.mem); nvn_dirty_unhold();
+            VRED("shadow pool memory: MAX_SHADOW (%d) reached", MAX_SHADOW);
+            vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0;
+        }
+        copy_readable(sp, lo, pr, npr);
+        nvn_dirty_unhold();
+        s.shadow = sp; s.shadow_idx = idx;
+        if (V.bda) { VkBufferDeviceAddressInfo bai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = s.buf}; s.bda = vk.vkGetBufferDeviceAddress(V.dev, &bai); }
+        if (!lock_whole()) pthread_rwlock_wrlock(&g_rw);
+        sg_insert(&s);
+        g_placed_bytes += n; if (g_placed_bytes > g_placed_peak) g_placed_peak = g_placed_bytes; t_place_bytes += n;
+        if (!lock_whole()) pthread_rwlock_unlock(&g_rw);
+        vka_mem_grew(n);
+        return 1;
+    }
     void *p = NULL; int ok = 0, replaced = 0;
     swap_begin(lo, hi);
     prot_readonly(pr, npr);   // writers wait in the fault hook from here
@@ -630,7 +843,22 @@ static void detach(int i, segvec *v) {   // caller holds g_pl, and g_rw for writ
 _Atomic uint32_t vka_seg_gen;   // bumped whenever a segment's buffer is destroyed: views made over segment buffers (vka_tbuf.c) are made again
 static void seg_free(const seg_t *s, int waited, uint64_t fence) {
     atomic_fetch_add(&vka_seg_gen, 1);
-    if (waited) { if (s->fd_alias) vk.vkUnmapMemory(V.dev, s->mem); vk.vkDestroyBuffer(V.dev, s->buf, NULL); vk.vkFreeMemory(V.dev, s->mem, NULL); return; }
+    if (s->shadow && s->shadow_idx >= 0) {
+        int idx = s->shadow_idx;
+        pthread_mutex_lock(&g_sh[idx].sync_mu);
+        uintptr_t lo = atomic_load_explicit(&g_sh[idx].lo, memory_order_relaxed);
+        atomic_store_explicit(&g_sh[idx].lo, 0, memory_order_release);
+        atomic_store_explicit(&g_sh[idx].hi, 0, memory_order_release);
+        for (size_t pg = 0; pg < g_sh[idx].n_pages; pg++) {
+            if (g_sh[idx].writable_bm[pg >> 6] >> (pg & 63) & 1)
+                mprotect((void *)(lo + (pg << 12)), 4096, PROT_READ | PROT_WRITE);
+        }
+        free((void *)g_sh[idx].dirty_bm);
+        free(g_sh[idx].writable_bm);
+        g_sh[idx].dirty_bm = NULL; g_sh[idx].writable_bm = NULL; g_sh[idx].shadow = NULL;
+        pthread_mutex_unlock(&g_sh[idx].sync_mu);
+    }
+    if (waited) { if (s->fd_alias || s->shadow) vk.vkUnmapMemory(V.dev, s->mem); vk.vkDestroyBuffer(V.dev, s->buf, NULL); vk.vkFreeMemory(V.dev, s->mem, NULL); return; }
     static _Atomic int nk; if (atomic_fetch_add(&nk, 1) < 8) VRED("giving back pool memory %#lx+%#zx: the GPU is not known to be done with it (fence %llu%s): its Vulkan memory is kept, not freed",
                                                                (unsigned long)s->lo, (size_t)(s->hi - s->lo), (unsigned long long)fence, vka_hung() ? ", GPU hang" : " not reached in the hang time");
 }
@@ -695,6 +923,12 @@ static void unplace(const seg_t *sp) {
     seg_t s = *sp; size_t n = s.hi - s.lo;
     uint64_t fence = vka_fence_last();
     int waited = vka_wait_done(fence, vka_hang_ns()) && !vka_hung();
+    if (s.shadow) {
+        seg_free(&s, waited, fence);
+        fb_gone(s.lo, s.hi, 1);
+        atomic_fetch_add(&g_give_ns, 0);
+        return;
+    }
     prun pr0[MAXRUN], *pr = pr0; int npr = prot_runs(s.lo, s.hi, pr, MAXRUN), nread = npr, exact = prot_known(pr, &npr, s.lo, s.hi);   // PEANUTS: pr may be the list below
     // PEANUTS begin: runs that were not read are taken as readable, and the copy below would fault on a hole the host holds inaccessible (a segment split by the
     // tracker and by holes has more runs than one read takes): then each hole's own runs, the placed parts between them read-write as before
@@ -995,7 +1229,16 @@ int plat_mem_read(uint64_t addr, void *buf, size_t len);
 uint64_t dm_guest_unmapped(uintptr_t addr, uint64_t len);
 int vka_cpu_read_gpu(uint64_t addr, uint64_t n, void *out) {
     if (!n) return 1;
-    if (vka_addr(addr, n, NULL, NULL, NULL)) { if (out) memcpy(out, (const void *)(uintptr_t)addr, (size_t)n); return 1; }
+    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
+    if (g && addr + n <= g->hi) {
+        if (out) {
+            if (g->shadow && !shadow_any_dirty(g->shadow_idx, (uintptr_t)addr, (size_t)n))
+                memcpy(out, (const uint8_t *)g->shadow + (addr - g->lo), (size_t)n);
+            else
+                memcpy(out, (const void *)(uintptr_t)addr, (size_t)n);
+        }
+        return 1;
+    }
     uint64_t done = 0;
     while (done < n) {
         uint64_t phys = 0;
@@ -1137,7 +1380,7 @@ static uint64_t part_gran(void) {
     if (v < 0) { int64_t m = VKA_ENV("DM_VK_PLACE_GRANULE_MB", 16); if (m < 1) m = 1; v = m << 20; uintptr_t al = pg_align(); v = (v + (int64_t)al - 1) & ~(int64_t)(al - 1); }
     return (uint64_t)v;
 }
-static int can_place(uint64_t size) { return size && vka_ok() && placed_on() && (V.placed || V.fd_alias); }
+static int can_place(uint64_t size) { return size && vka_ok() && placed_on() && (V.placed || V.fd_alias || V.shadow_mem); }
 // Place [mem, mem+size) (page aligned out): its segments into *l (which may list some already: they take no second reference). Caller holds g_pl. *lg: the placed total
 // crossed a 256 MiB step since the last line (*tot). *mine: the bytes this call placed
 static int place_pool(uintptr_t mem, uint64_t size, seglist *l, int *lg, uint64_t *tot, uint64_t *mine_out) {
@@ -1484,7 +1727,7 @@ static void join_finish(seg_t *sp, seg_t *old, int cnt, seglist *l) {
 // that lie across a 16 MiB part's end (missing background textures; `which are not joined (a part is an exported alias)`, 2026-11-13)
 static int join_alias(int k0, int k1, seglist *l) {
     uintptr_t lo = g_sg[k0].lo, hi = g_sg[k1].hi; size_t n = hi - lo; int cnt = k1 - k0 + 1;
-    vka_fd_memory ex; VkResult r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, &ex);
+    vka_fd_memory ex; VkResult r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, V.fd_alias, &ex);
     if (r) { VRED("joining pool memory %#lx+%#zx (exported alias): no allocation for it (%d; %.2f GiB placed): its %d parts stay apart", (unsigned long)lo, n, r, g_placed_bytes / 1073741824.0, cnt); return 0; }
     seg_t s = {lo, hi, .mem = ex.mem, .buf = ex.buf, .refs = 1, .fd_alias = 1};
     seg_t *old = malloc((size_t)cnt * sizeof *old); if (!old) { vka_fd_destroy(&vk, V.dev, &ex); return 0; }
@@ -1544,6 +1787,7 @@ void vka_mem_join_stats(uint64_t *idle_ns) { *idle_ns = g_join_idle_ns; }
 // At the start of a submission (vka_rp_sub_begin, the replay thread; nothing recorded is held back there): the joins the asks queued (Joining parts). The queue is
 // waited idle once for all of them. A pool being placed (lazy 2) keeps its joins for the next submission; one finalized or placed whole since drops them
 void vka_mem_join_due(void) {
+    if (V.shadow_mem) return;
     int has_join = atomic_load_explicit(&g_join_n, memory_order_relaxed);
     int has_rjoin = atomic_load_explicit(&g_rjoin_n, memory_order_relaxed);   // PEANUTS: targeted cross-pool virtual-pool joins
     int has_contig = contiguous_segs_due();

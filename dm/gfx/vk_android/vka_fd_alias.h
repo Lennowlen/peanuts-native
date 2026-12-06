@@ -24,12 +24,12 @@ static void vka_fd_destroy(vka_fns *f, VkDevice dev, vka_fd_memory *m) {
     *m = (vka_fd_memory){.fd = -1};
 }
 
-static VkResult vka_fd_create(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
-                              VkDeviceSize n, int bda, vka_fd_memory *out) {
+static VkResult vka_fd_create_kind(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
+                                   VkDeviceSize n, int bda, VkExternalMemoryHandleTypeFlagBits htype, vka_fd_memory *out) {
     *out = (vka_fd_memory){.fd = -1};
     if (!f->vkGetMemoryFdKHR || !f->vkGetPhysicalDeviceExternalBufferProperties) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkPhysicalDeviceExternalBufferInfo qi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, .usage = vka_guest_usage(bda),
-                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+                                            .handleType = htype};
     VkExternalBufferProperties ep = {VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES}; f->vkGetPhysicalDeviceExternalBufferProperties(pd, &qi, &ep);
     if (!(ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) return VK_ERROR_FEATURE_NOT_PRESENT;
     VkExternalMemoryBufferCreateInfo ei = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = qi.handleType};
@@ -54,10 +54,17 @@ fail:
     vka_fd_destroy(f, dev, out); return r;
 }
 
+static inline VkResult vka_fd_create(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
+                              VkDeviceSize n, int bda, int mode, vka_fd_memory *out) {
+    VkExternalMemoryHandleTypeFlagBits ht = mode == 2 ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    return vka_fd_create_kind(f, pd, dev, mp, n, bda, ht, out);
+}
+
 static int vka_fd_enabled(void) { const char *e = getenv("DM_VK_FD_ALIAS"); return !e || strcmp(e, "0"); }
 
-static int vka_fd_probe(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp, int bda, char *why, size_t whyn) {
-    const size_t n = 65536; vka_fd_memory m; VkResult r = vka_fd_create(f, pd, dev, mp, n, bda, &m);
+static int vka_fd_probe_one(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp, int bda,
+                            VkExternalMemoryHandleTypeFlagBits ht, char *why, size_t whyn) {
+    const size_t n = 65536; vka_fd_memory m; VkResult r = vka_fd_create_kind(f, pd, dev, mp, n, bda, ht, &m);
     if (r) { snprintf(why, whyn, "export allocation failed (%d)", r); return 0; }
     void *at = mmap(NULL, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); int ok = 0;
     if (at != MAP_FAILED) {
@@ -74,4 +81,16 @@ static int vka_fd_probe(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkP
         munmap(at, n);
     } else snprintf(why, whyn, "alias reservation failed (errno %d)", errno);
     vka_fd_destroy(f, dev, &m); return ok;
+}
+
+static int vka_fd_probe(vka_fns *f, VkPhysicalDevice pd, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp, int bda, int has_dmabuf, char *why, size_t whyn) {
+    if (vka_fd_probe_one(f, pd, dev, mp, bda, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, why, whyn)) return 1;
+    if (has_dmabuf) {
+        char why2[160];
+        if (vka_fd_probe_one(f, pd, dev, mp, bda, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, why2, sizeof why2)) {
+            snprintf(why, whyn, "dma_buf: %s", why2);
+            return 2;
+        }
+    }
+    return 0;
 }

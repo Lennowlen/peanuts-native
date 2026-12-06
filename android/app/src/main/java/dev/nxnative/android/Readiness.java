@@ -52,12 +52,12 @@ final class Readiness {
         @Override public String toString() { return "[" + status + "] " + title + ": " + message; }
     }
 
-    /** What the host needs whatever the game: vka_dev.c stops without the first ones (Vulkan 1.3, the queue, timeline semaphores, dynamic rendering), and without
-     *  placed memory maps, update-after-bind texture tables or a swapchain it runs but draws or shows nothing (its [RED] lines say so) */
+    /** What the host needs whatever the game: vka_dev.c stops without the first ones (Vulkan 1.2+, the queue, timeline semaphores, dynamic rendering), and without
+     *  placed memory maps (or exported-alias / shadow-buffer fallback), update-after-bind texture tables or a swapchain it runs but draws or shows nothing (its [RED] lines say so) */
     static final List<Req> HOST = Collections.unmodifiableList(List.of(
-            new Req(true, "android.sdk", "33", "Android 13 or newer: games need it (the app itself runs on Android 12)"),   // PEANUTS: Android 12 (the reason shows only when the row fails, below API 33)
-            new Req(true, "vk.instance", "1.3", "Vulkan 1.3 loader: the graphics replay is written for Vulkan 1.3"),
-            new Req(true, "vk.api", "1.3", "Vulkan 1.3 GPU driver: the graphics replay is written for Vulkan 1.3"),
+            new Req(false, "android.sdk", "33", "Android 13 or newer: recommended; Android 12 works when the GPU driver supports the required Vulkan features"),
+            new Req(true, "vk.instance", "1.1", "Vulkan 1.1+ loader: the graphics replay needs Vulkan 1.1 or newer loader"),
+            new Req(true, "vk.api", "1.2", "Vulkan 1.2+ GPU driver: the graphics replay needs Vulkan 1.2 or newer"),
             new Req(true, "queue.graphicsCompute", "1", "A graphics and compute queue: everything is submitted to one such queue"),
             new Req(true, "feature.timelineSemaphore", "1", "Timeline semaphores: the game's fences are built on them"),
             new Req(true, "feature.dynamicRendering", "1", "Dynamic rendering: every render pass is recorded with it"),
@@ -146,6 +146,11 @@ final class Readiness {
             if ("1".equals(facts.get("memory.fdAlias")) && compare("1", r.min) >= 0 &&
                     (r.fact.equals("ext.VK_EXT_map_memory_placed") || r.fact.equals("feature.memoryMapPlaced") || r.fact.equals("ext.VK_KHR_map_memory2"))) {
                 out.add(new Check(r.title, Status.PASS, "Guest-address memory is available through a tested exported-memory alias (memory.fdAlias=1).", null));
+                continue;
+            }
+            if ("1".equals(facts.get("memory.shadowFallback")) && compare("1", r.min) >= 0 &&
+                    (r.fact.equals("ext.VK_EXT_map_memory_placed") || r.fact.equals("feature.memoryMapPlaced") || r.fact.equals("ext.VK_KHR_map_memory2"))) {
+                out.add(new Check(r.title, Status.PASS, "Guest-address memory is available through shadow-buffer dirty-page sync (memory.shadowFallback=1).", null));
                 continue;
             }
             // PEANUTS begin: advertised placed maps that fail a real guest-buffer remap are unusable (#47).
