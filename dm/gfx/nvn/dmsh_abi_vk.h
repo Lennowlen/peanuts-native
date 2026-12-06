@@ -26,7 +26,7 @@
 #define DMSH_VK_SUBGROUP_SIZE 64
 // Storage buffer alignment: every storage buffer the translator made of global memory (kinds SBUF, SBUF_UBO, UBO_PTR) is bound at its guest address rounded down to this
 // (addr & ~(DMSH_VK_SSBO_ALIGN - 1)), its range grown by the difference; the shader adds the difference back. The device's minStorageBufferOffsetAlignment must divide it
-#define DMSH_VK_SSBO_ALIGN 64
+#define DMSH_VK_SSBO_ALIGN 256
 // Shared memory: a compute program declaring more than this (with the translator's HMMA scratch) keeps its main shared memory in a storage buffer, binding kind
 // DMSH_VK_KIND_SHARED_SPILL (Program.cs job key shared_max; Ryujinx StructuredIr/SharedSpillInfo.cs). The Switch 2 gives a workgroup 48 KiB, the Adreno 840 32 KiB
 // (maxComputeSharedMemorySize 32768, which the device must reach); the entry's shared is then what stays in workgroup memory

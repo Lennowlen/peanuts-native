@@ -36,7 +36,11 @@ This fork extends `igawa6/peanuts-native` so Switch 2 titles can run on devices 
 - `dm/gfx/vk_android/vka_bcn.h` & `dm/gfx/vk_android/vka_tex.c`:
   - Added a CPU block decoder for BC1, BC2, BC3, BC4 (UNORM/SNORM), BC5 (UNORM/SNORM), BC6H (UF16/SF16), and BC7 when the GPU does not report `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT` for BCn formats, decoding into `RGBA8` (`UNORM`/`SRGB`/`SNORM`) or `RGBA16F` during texture upload.
 
-### 5. Build Flexibility
+### 5. 256-Byte Storage Buffer Alignment (`DMSH_VK_SSBO_ALIGN`)
+- `dm/gfx/nvn/dmsh_abi_vk.h` & `dm/gfx/nvn/dmsh_chain_vk.h`:
+  - Changed `DMSH_VK_SSBO_ALIGN` from `64` to `256` (regenerating `dmsh_chain_vk.h` via `vk_android_build.py --header`). Maleoon 920A and many ARM Mali GPUs report `minStorageBufferOffsetAlignment = 256`, which caused `vka_shader.c` to refuse 64-byte-aligned shader libraries (`sa % V.sb_align != 0`). Using `256` satisfies both 64-byte (Adreno) and 256-byte (Maleoon/Mali) devices.
+
+### 6. Build Flexibility
 - `android/app/build.gradle`:
   - `ndkVersion` reads `-PnxNdkVersion` (defaulting to `'28.2.13676358'`).
 
