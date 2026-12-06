@@ -257,6 +257,8 @@ vka_gmem_gen_t vka_gmem_gen(void);
 extern _Atomic uint32_t vka_seg_gen;   // vka_mem.c: bumped when a segment's buffer is destroyed (views over segment buffers are made again)
 void vka_mem_join_due(void);   // the replay thread at a submission's start: joins the parts of pools placed by parts that a range given to the GPU lies across (vka_mem.c)
 void vka_mem_sync_gpu(void);   // shadow-memory fallback: copy dirty guest pages to their shadow Vulkan buffers before GPU submission (vka_mem.c)
+void vka_mem_mark_gpu_write(uint64_t addr, uint64_t len);   // shadow-memory fallback: record a GPU write range for CPU sync-back on fence completion
+void vka_mem_sync_cpu(uint64_t done_fence);                 // shadow-memory fallback: copy GPU-written ranges back to guest RAM when fence completes
 int vka_pool_bda(uint64_t addr, VkDeviceAddress *bda);   // the device address of a pool byte (the table the binding side reads)
 void *vka_mem_mapped(size_t n);   // no placed maps: a mapped allocation as a segment where the driver maps it (the selftest on an emulator)
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max);   // the placed segments by address (guest range and device address); the count

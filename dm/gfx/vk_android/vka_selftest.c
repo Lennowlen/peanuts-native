@@ -100,6 +100,7 @@ static int streamed_mip_test(uint8_t *cmd, uint8_t *rb) {
 }
 
 int nxhost_vk_selftest(ANativeWindow *w, int frames) {
+    void crash_install(void); crash_install();
     if (w) nxhost_set_window(w);
     if (!vka_init()) { VRED("selftest: no Vulkan device"); return 1; }
     int bad = 0;

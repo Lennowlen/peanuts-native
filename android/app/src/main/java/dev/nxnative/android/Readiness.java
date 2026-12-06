@@ -56,7 +56,7 @@ final class Readiness {
      *  placed memory maps (or exported-alias / shadow-buffer fallback), update-after-bind texture tables or a swapchain it runs but draws or shows nothing (its [RED] lines say so) */
     static final List<Req> HOST = Collections.unmodifiableList(List.of(
             new Req(false, "android.sdk", "33", "Android 13 or newer: recommended; Android 12 works when the GPU driver supports the required Vulkan features"),
-            new Req(true, "vk.instance", "1.2", "Vulkan 1.2+ loader: the graphics replay needs Vulkan 1.2 or newer"),
+            new Req(true, "vk.instance", "1.1", "Vulkan 1.1+ loader: the graphics replay needs Vulkan 1.1 or newer loader"),
             new Req(true, "vk.api", "1.2", "Vulkan 1.2+ GPU driver: the graphics replay needs Vulkan 1.2 or newer"),
             new Req(true, "queue.graphicsCompute", "1", "A graphics and compute queue: everything is submitted to one such queue"),
             new Req(true, "feature.timelineSemaphore", "1", "Timeline semaphores: the game's fences are built on them"),

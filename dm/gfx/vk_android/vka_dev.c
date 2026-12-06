@@ -134,7 +134,7 @@ static int init_once(void) {
     VKA_GLOBAL_FNS(G)
 #undef G
     uint32_t api = VK_API_VERSION_1_0; if (vk.vkEnumerateInstanceVersion) vk.vkEnumerateInstanceVersion(&api);
-    if (api < VK_API_VERSION_1_2) { VRED("Vulkan instance %u.%u: the replay needs 1.2", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api)); return 0; }
+    if (api < VK_API_VERSION_1_1) { VRED("Vulkan instance %u.%u: the replay needs 1.1+", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api)); return 0; }
     uint32_t ne = 0; vk.vkEnumerateInstanceExtensionProperties(NULL, &ne, NULL);
     VkExtensionProperties *ie = calloc(ne ? ne : 1, sizeof *ie); vk.vkEnumerateInstanceExtensionProperties(NULL, &ne, ie);
     const char *iext[4]; uint32_t niext = 0;
@@ -148,7 +148,7 @@ static int init_once(void) {
         free(lp); VLOG("DM_VK_VALIDATE: validation layer %s", nlayer ? "on" : "not installed");
     }
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "nxnative", .pEngineName = "nxnative",   // PEANUTS: bounded draw ranges
-        .apiVersion = api >= VK_API_VERSION_1_4 ? VK_API_VERSION_1_4 : api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2};
+        .apiVersion = api >= VK_API_VERSION_1_4 ? VK_API_VERSION_1_4 : api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : api >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai, .enabledExtensionCount = niext, .ppEnabledExtensionNames = iext,
                                 .enabledLayerCount = nlayer, .ppEnabledLayerNames = &layer};
     VkResult r = vk.vkCreateInstance(&ici, NULL, &V.inst);
@@ -179,7 +179,7 @@ static int init_once(void) {
 
     uint32_t nde = 0; vk.vkEnumerateDeviceExtensionProperties(V.pd, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde ? nde : 1, sizeof *de); vk.vkEnumerateDeviceExtensionProperties(V.pd, NULL, &nde, de);
-    const char *dext[32]; uint32_t ndext = 0;   // PEANUTS: 32 (AHardwareBuffer + Vulkan 1.2 KHR fallbacks)
+    const char *dext[40]; uint32_t ndext = 0;   // PEANUTS: 40 (AHardwareBuffer + Vulkan 1.2/1.3 KHR/EXT fallbacks)
     { char q[700]; size_t qn = 0; q[0] = 0;   // the vendor's own extensions (tile properties, render pass transforms ...): what a tiler-specific path could use
       for (uint32_t i = 0; i < nde && qn < sizeof q; i++) if (strstr(de[i].extensionName, "_QCOM_")) qn += (size_t)snprintf(q + qn, sizeof q - qn, " %s", de[i].extensionName + 3);
       if (qn) VLOG("device extensions of the vendor:%s", q); }
@@ -249,11 +249,21 @@ static int init_once(void) {
     if (x_icc) dext[ndext++] = VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
     V.mem_budget = has_ext(de, nde, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);   // the image heap's budget, for the texture cache's limit (vka_tex.c img_limit_update)
     if (V.mem_budget) dext[ndext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
-    int x_dyn_ren = !v13 && has_ext(de, nde, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    int has_khr_dr = has_ext(de, nde, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    int x_dyn_ren = !v13 && has_khr_dr;
     int x_sync2 = !v13 && has_ext(de, nde, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     int x_sg_ctl = !v13 && has_ext(de, nde, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     int x_pcc = !v13 && has_ext(de, nde, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
-    if (x_dyn_ren) dext[ndext++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+    if ((x_dyn_ren || ai.apiVersion < VK_API_VERSION_1_3) && has_khr_dr) dext[ndext++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+    if (ai.apiVersion < VK_API_VERSION_1_2) {
+        if (has_ext(de, nde, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) dext[ndext++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+        if (has_ext(de, nde, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) dext[ndext++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+        if (has_ext(de, nde, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME)) dext[ndext++] = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
+    }
+    if (ai.apiVersion < VK_API_VERSION_1_3) {
+        if (has_ext(de, nde, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+        if (has_ext(de, nde, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
+    }
     if (x_sync2) dext[ndext++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
     if (x_sg_ctl) dext[ndext++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     if (x_pcc) dext[ndext++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
@@ -321,8 +331,31 @@ static int init_once(void) {
 #define D(f) vk.f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f);
     VKA_DEVICE_FNS(D)
 #undef D
-    if (!vk.vkCmdBeginRendering) vk.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBeginRenderingKHR");
-    if (!vk.vkCmdEndRendering) vk.vkCmdEndRendering = (PFN_vkCmdEndRendering)vk.vkGetDeviceProcAddr(V.dev, "vkCmdEndRenderingKHR");
+#define F(core, ext) if (!vk.core) vk.core = (PFN_##core)vk.vkGetDeviceProcAddr(V.dev, #ext);
+    F(vkGetBufferDeviceAddress, vkGetBufferDeviceAddressKHR)
+    F(vkWaitSemaphores, vkWaitSemaphoresKHR)
+    F(vkGetSemaphoreCounterValue, vkGetSemaphoreCounterValueKHR)
+    F(vkSignalSemaphore, vkSignalSemaphoreKHR)
+    F(vkCmdDrawIndirectCount, vkCmdDrawIndirectCountKHR)
+    F(vkCmdDrawIndexedIndirectCount, vkCmdDrawIndexedIndirectCountKHR)
+    F(vkCmdBeginRendering, vkCmdBeginRenderingKHR)
+    F(vkCmdEndRendering, vkCmdEndRenderingKHR)
+    F(vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2EXT)
+    F(vkCmdSetCullMode, vkCmdSetCullModeEXT)
+    F(vkCmdSetFrontFace, vkCmdSetFrontFaceEXT)
+    F(vkCmdSetPrimitiveTopology, vkCmdSetPrimitiveTopologyEXT)
+    F(vkCmdSetDepthTestEnable, vkCmdSetDepthTestEnableEXT)
+    F(vkCmdSetDepthWriteEnable, vkCmdSetDepthWriteEnableEXT)
+    F(vkCmdSetDepthCompareOp, vkCmdSetDepthCompareOpEXT)
+    F(vkCmdSetDepthBoundsTestEnable, vkCmdSetDepthBoundsTestEnableEXT)
+    F(vkCmdSetStencilTestEnable, vkCmdSetStencilTestEnableEXT)
+    F(vkCmdSetStencilOp, vkCmdSetStencilOpEXT)
+    F(vkCmdSetDepthBiasEnable, vkCmdSetDepthBiasEnableEXT)
+    F(vkCmdSetRasterizerDiscardEnable, vkCmdSetRasterizerDiscardEnableEXT)
+    F(vkCmdSetPrimitiveRestartEnable, vkCmdSetPrimitiveRestartEnableEXT)
+#undef F
+    if (!vk.vkGetBufferDeviceAddress) V.bda = 0;
+    if (!vk.vkCmdDrawIndirectCount || !vk.vkCmdDrawIndexedIndirectCount) V.draw_count = 0;
     if (!vk.vkCmdBeginRendering || !vk.vkCmdEndRendering) { VRED("the device lacks vkCmdBeginRendering / vkCmdEndRendering"); return 0; }
     if (!fm5.maintenance5) vk.vkCmdBindIndexBuffer2KHR = NULL;   // PEANUTS: bounded draw ranges
     else if (core_m5) vk.vkCmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBindIndexBuffer2");
@@ -678,6 +711,7 @@ void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {
         if (pend && atomic_fetch_add(&k, 1) < 8) VRED("fence %llu done on the CPU while %llu earlier fences' effects are pending (done %llu, submitted %llu)", (unsigned long long)fence, (unsigned long long)pend, (unsigned long long)g_done, (unsigned long long)g_submitted);
     }
     if (fence > g_submitted) g_submitted = fence;
+    vka_mem_sync_cpu(fence);
     if (fence > g_done) __atomic_store_n(&g_done, fence, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_fcv); pthread_mutex_unlock(&g_fmu);
 }
@@ -957,6 +991,7 @@ static void *completion_main(void *arg) {
                 if (p->run) p->run(p->ops, p->n); else free(p->ops);
             }
         }
+        vka_mem_sync_cpu(v);
         pthread_mutex_lock(&g_fmu);
         for (uint64_t f = done + 1; f <= v; f++) if (g_post[f % POST_RING].fence == f) g_post[f % POST_RING].fence = 0;
         if (v > g_done) __atomic_store_n(&g_done, v, __ATOMIC_RELEASE);

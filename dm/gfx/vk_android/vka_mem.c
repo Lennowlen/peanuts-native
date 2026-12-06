@@ -205,6 +205,72 @@ static int shadow_any_dirty(int idx, uintptr_t addr, size_t len) {
     return 0;
 }
 
+enum { MAX_GPUW = 512 };
+typedef struct { uint64_t lo, hi, fence; } gpuw_t;
+static gpuw_t g_gpuw[MAX_GPUW];
+static int g_ngpuw;
+static pthread_mutex_t g_gpuw_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void vka_mem_mark_gpu_write(uint64_t addr, uint64_t len) {
+    if (!V.shadow_mem || !len) return;
+    uint64_t vka_exec_cur_fence(void);
+    uint64_t f = vka_exec_cur_fence();
+    uint64_t lo = addr & ~4095ull, hi = (addr + len + 4095ull) & ~4095ull;
+    if (hi - lo > (64ull << 20)) hi = lo + (64ull << 20);
+    pthread_mutex_lock(&g_gpuw_mu);
+    for (int i = 0; i < g_ngpuw; i++) {
+        if (g_gpuw[i].fence == f && g_gpuw[i].lo <= hi && lo <= g_gpuw[i].hi) {
+            if (lo < g_gpuw[i].lo) g_gpuw[i].lo = lo;
+            if (hi > g_gpuw[i].hi) g_gpuw[i].hi = hi;
+            pthread_mutex_unlock(&g_gpuw_mu);
+            return;
+        }
+    }
+    if (g_ngpuw < MAX_GPUW) g_gpuw[g_ngpuw++] = (gpuw_t){lo, hi, f};
+    pthread_mutex_unlock(&g_gpuw_mu);
+}
+
+void vka_mem_sync_cpu(uint64_t done_fence) {
+    if (!V.shadow_mem) return;
+    gpuw_t todo[MAX_GPUW]; int ntodo = 0;
+    pthread_mutex_lock(&g_gpuw_mu);
+    int keep = 0;
+    for (int i = 0; i < g_ngpuw; i++) {
+        if (g_gpuw[i].fence <= done_fence) todo[ntodo++] = g_gpuw[i];
+        else g_gpuw[keep++] = g_gpuw[i];
+    }
+    g_ngpuw = keep;
+    pthread_mutex_unlock(&g_gpuw_mu);
+    if (!ntodo) return;
+    int n = atomic_load_explicit(&g_nsh, memory_order_acquire);
+    for (int t = 0; t < ntodo; t++) {
+        for (int i = 0; i < n; i++) {
+            uintptr_t lo = atomic_load_explicit(&g_sh[i].lo, memory_order_acquire);
+            uintptr_t hi = atomic_load_explicit(&g_sh[i].hi, memory_order_acquire);
+            if (lo >= hi || todo[t].hi <= lo || todo[t].lo >= hi) continue;
+            pthread_mutex_lock(&g_sh[i].sync_mu);
+            lo = atomic_load_explicit(&g_sh[i].lo, memory_order_relaxed);
+            hi = atomic_load_explicit(&g_sh[i].hi, memory_order_relaxed);
+            if (lo < hi) {
+                uintptr_t s = (uintptr_t)todo[t].lo > lo ? (uintptr_t)todo[t].lo : lo;
+                uintptr_t e = (uintptr_t)todo[t].hi < hi ? (uintptr_t)todo[t].hi : hi;
+                if (s < e) {
+                    size_t p0 = (s - lo) >> 12, p1 = (e - 1 - lo) >> 12;
+                    for (size_t pg = p0; pg <= p1; pg++) {
+                        if (!(g_sh[i].writable_bm[pg >> 6] >> (pg & 63) & 1)) continue;
+                        if (atomic_load_explicit(&g_sh[i].dirty_bm[pg >> 6], memory_order_acquire) >> (pg & 63) & 1) continue;
+                        uintptr_t paddr = lo + (pg << 12);
+                        mprotect((void *)paddr, 4096, PROT_READ | PROT_WRITE);
+                        memcpy((void *)paddr, g_sh[i].shadow + (pg << 12), 4096);
+                        mprotect((void *)paddr, 4096, PROT_READ);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_sh[i].sync_mu);
+        }
+    }
+}
+
 static void swap_hooks_once(void) {
     dm_fault_hook_register(swap_fault); dm_fault_hook_register(shadow_fault);
     dm_guest_write_prep_register(swap_prep); dm_guest_write_prep_register(shadow_prep);
