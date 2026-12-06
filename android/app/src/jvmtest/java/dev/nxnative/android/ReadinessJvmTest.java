@@ -64,6 +64,10 @@ public final class ReadinessJvmTest {
         check(Readiness.any(brokenMaps, Readiness.Status.FAIL) && brokenMaps.stream().anyMatch(c -> c.status == Readiness.Status.FAIL && c.message.contains("remap test failed")), "advertised but unusable maps fail");
         List<Readiness.Check> aliasMaps = Readiness.evaluate(Readiness.merge(all + "memory.placedUsable=0\nmemory.fdAlias=1\n", 14.66, 36), rows);
         check(!Readiness.any(aliasMaps, Readiness.Status.FAIL), "tested exported alias rescues failed placed maps");
+        List<Readiness.Check> shadowMaps = Readiness.evaluate(Readiness.merge(all.replace("ext.VK_EXT_map_memory_placed=1\nfeature.memoryMapPlaced=1\n", "")
+                .replace("vk.instance=1.4.0\n", "vk.instance=1.2.0\n").replace("vk.api=1.4.295\n", "vk.api=1.2.200\n")
+                + "memory.placedUsable=0\nmemory.shadowFallback=1\n", 14.66, 31), rows);
+        check(!Readiness.any(shadowMaps, Readiness.Status.FAIL), "Android 12 + Vulkan 1.2 + shadowFallback passes readiness: " + shadowMaps);
         // PEANUTS end
         check(Readiness.summary("0123456789ABCDEF", f, l).startsWith("[readiness] 0123456789ABCDEF: PASS; Test GPU, Vulkan 1.4.295; driver Test driver (v1 = one), driver ID 8"), "summary " + Readiness.summary("0123456789ABCDEF", f, l));
 
@@ -88,13 +92,13 @@ public final class ReadinessJvmTest {
 
         // No Vulkan facts (no answer, or a host that cannot report): one warning, nothing called missing; the launcher's own facts still checked
         l = Readiness.evaluate(Readiness.merge(null, 15, 32), game);
-        check(Readiness.of(l, Readiness.Status.FAIL).size() == 1 && find(l, "Android 13 or newer").status == Readiness.Status.FAIL && find(l, "GPU features").status == Readiness.Status.WARNING, "no facts: " + l);
+        check(!Readiness.any(l, Readiness.Status.FAIL) && find(l, "Android 13 or newer").status == Readiness.Status.WARNING && find(l, "GPU features").status == Readiness.Status.WARNING, "no facts: " + l);
         l = Readiness.evaluate(Readiness.merge("unchecked=the GPU check did not answer in 8 s\n", 15, 36), game);
         check(!Readiness.any(l, Readiness.Status.FAIL) && find(l, "GPU features").message.contains("did not answer"), "a timeout is no failure: " + l);
         // The driver answered and failed: one failure
         l = Readiness.evaluate(Readiness.merge("error=vkCreateInstance returned -9\nvk.instance=1.3.0\n", 15, 36), game);
         check(find(l, "GPU features").status == Readiness.Status.FAIL && find(l, "GPU features").message.contains("vkCreateInstance returned -9")
-                && find(l, "Vulkan 1.3 loader").status == Readiness.Status.PASS && Readiness.of(l, Readiness.Status.FAIL).size() == 1, "an error line: " + l);
+                && find(l, "Vulkan 1.2+ loader").status == Readiness.Status.PASS && Readiness.of(l, Readiness.Status.FAIL).size() == 1, "an error line: " + l);
 
         // Status and the driver's environment
         check(Readiness.status("playable") == null && Readiness.status("") == null && Readiness.status("bring-up").status == Readiness.Status.WARNING, "status");

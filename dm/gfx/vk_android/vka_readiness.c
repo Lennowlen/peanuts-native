@@ -46,7 +46,7 @@ static const struct { const char *name; VkFormat f; } k_sparse_fmt[] = {
 
 // PEANUTS: a temporary device probes guest-buffer remaps, including advertised support (#47), and the exported-alias fallback.
 // Unadvertised placed maps remain supported (vka_dev.c vka_placed_probe: Qualcomm 512.863).
-static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, int map2_ext, int fd_ext, int advertised, outbuf *o, int *fd_alias) {
+static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, int map2_ext, int fd_ext, int dmabuf_ext, int advertised, outbuf *o, int *fd_alias) {
     const char *e = getenv("DM_VK_PLACED_PROBE"); int try_placed = !e || strcmp(e, "0");
 #define I(f) PFN_##f f = (PFN_##f)gipa(inst, #f);
     I(vkCreateDevice) I(vkGetDeviceProcAddr) I(vkGetPhysicalDeviceMemoryProperties)
@@ -54,9 +54,10 @@ static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, 
 #undef I
     if (!vkCreateDevice || !vkGetDeviceProcAddr || !vkGetPhysicalDeviceMemoryProperties) { put(o, "memory.placedUsable=0\nmemory.placedProbe=missing device entry points\n"); return 0; }   // PEANUTS
     float prio = 1; VkDeviceQueueCreateInfo q = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio};
-    const char *exts[3]; uint32_t next = 0;   // PEANUTS: enable placed maps when advertised
+    const char *exts[4]; uint32_t next = 0;   // PEANUTS: enable placed maps when advertised
     if (map2_ext) exts[next++] = VK_KHR_MAP_MEMORY_2_EXTENSION_NAME;
     if (fd_ext) exts[next++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    if (fd_ext && dmabuf_ext) exts[next++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
     if (advertised) exts[next++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;   // PEANUTS
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};   // PEANUTS
     VkPhysicalDeviceBufferDeviceAddressFeatures bda = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
@@ -103,8 +104,29 @@ static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, 
         FD_LOAD(vkCreateBuffer) FD_LOAD(vkDestroyBuffer) FD_LOAD(vkGetBufferMemoryRequirements) FD_LOAD(vkBindBufferMemory)
         FD_LOAD(vkAllocateMemory) FD_LOAD(vkFreeMemory) FD_LOAD(vkMapMemory) FD_LOAD(vkUnmapMemory) FD_LOAD(vkGetMemoryFdKHR)
 #undef FD_LOAD
-        char why[160]; *fd_alias = vka_fd_probe(&f, pd, dev, &mp, bda.bufferDeviceAddress, why, sizeof why);
-        put(o, "memory.fdAlias=%d\nmemory.fdAliasProbe=%s\n", *fd_alias, why);
+        char why[160]; *fd_alias = vka_fd_probe(&f, pd, dev, &mp, bda.bufferDeviceAddress, dmabuf_ext, why, sizeof why);
+        put(o, "memory.fdAlias=%d\nmemory.fdAliasProbe=%s\n", *fd_alias ? 1 : 0, why);
+    }
+    if (!ok && !*fd_alias) {
+        int sh_ok = 0;
+        if (type != ~0u && probe.vkCreateBuffer && probe.vkAllocateMemory && probe.vkBindBufferMemory && probe.vkMapMemory && probe.vkUnmapMemory) {
+            VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE; void *sp = NULL;
+            VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536, .usage = vka_guest_usage(bda.bufferDeviceAddress), .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+            if (!probe.vkCreateBuffer(dev, &bi, NULL, &sb)) {
+                VkMemoryRequirements mr; probe.vkGetBufferMemoryRequirements(dev, sb, &mr);
+                VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+                VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = bda.bufferDeviceAddress ? &af : NULL, .allocationSize = mr.size, .memoryTypeIndex = type};
+                if ((mr.memoryTypeBits & (1u << type)) && !probe.vkAllocateMemory(dev, &ai, NULL, &sm) && !probe.vkBindBufferMemory(dev, sb, sm, 0) &&
+                    !probe.vkMapMemory(dev, sm, 0, VK_WHOLE_SIZE, 0, &sp) && sp) {
+                    volatile uint32_t *w = sp; w[0] = 0x5eed1234u; w[16383] = 0xc0ffee00u;
+                    sh_ok = w[0] == 0x5eed1234u && w[16383] == 0xc0ffee00u;
+                    probe.vkUnmapMemory(dev, sm);
+                }
+                if (sm) probe.vkFreeMemory(dev, sm, NULL);
+                if (sb) probe.vkDestroyBuffer(dev, sb, NULL);
+            }
+        }
+        put(o, "memory.shadowFallback=%d\n", sh_ok);
     }
     if (vkDestroyDevice) vkDestroyDevice(dev, NULL);
     return ok;
@@ -125,7 +147,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
     put_ver(&o, "vk.instance", api);
     if (!vkCreateInstance) { put(&o, "error=no vkCreateInstance\n"); return 1; }
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "nxnative readiness", .pEngineName = "nxnative",
-                            .apiVersion = api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : api >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0};
+                            .apiVersion = api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : api >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : api >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
     VkInstance inst; VkResult r = vkCreateInstance(&ici, NULL, &inst);
     if (r) { put(&o, "error=vkCreateInstance returned %d\n", r); return 1; }
@@ -146,7 +168,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
     // Extensions
     uint32_t nde = 0; vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde ? nde : 1, sizeof *de); vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, de);
-    int mesh = 0, placed = 0, map2_ext = 0, fd_ext = 0;
+    int mesh = 0, placed = 0, map2_ext = 0, fd_ext = 0, dmabuf_ext = 0, dyn_ren_ext = 0;
     for (size_t k = 0; k < sizeof k_exts / sizeof *k_exts; k++)
         for (uint32_t i = 0; i < nde; i++) if (!strcmp(de[i].extensionName, k_exts[k])) {
             put(&o, "ext.%s=1\n", k_exts[k]);
@@ -156,10 +178,14 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
             if (!strcmp(k_exts[k], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) fd_ext = 1;
             break;
         }
+    for (uint32_t i = 0; i < nde; i++) {
+        if (!strcmp(de[i].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) dyn_ren_ext = 1;
+        if (!strcmp(de[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) dmabuf_ext = 1;
+    }
     put(&o, "ext.count=%u\n", nde);
     free(de);
     // Placed maps the driver has but does not advertise count as present (the replay uses them the same way: vka_dev.c)
-    int fd_alias = 0, placed_ok = placed_memory_probe(gipa, inst, pd, map2_ext, fd_ext, placed, &o, &fd_alias);   // PEANUTS: probe advertised drivers too
+    int fd_alias = 0, placed_ok = placed_memory_probe(gipa, inst, pd, map2_ext, fd_ext, dmabuf_ext, placed, &o, &fd_alias);   // PEANUTS: probe advertised drivers too
     int placed_hidden = !placed && placed_ok;   // PEANUTS
     if (placed_hidden) put(&o, "ext.%s=1\next.%s=1\nplaced.unadvertised=1\n", VK_KHR_MAP_MEMORY_2_EXTENSION_NAME, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
 
@@ -189,12 +215,13 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
     VkPhysicalDeviceMeshShaderFeaturesEXT fms = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT fmp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceDynamicRenderingFeatures fdr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     void *chain = NULL;   // only the structures this device's version and extensions define
 #define LINK(on, st) if (on) { (st).pNext = chain; chain = &(st); }
-    LINK(mesh, fms) LINK(placed, fmp) LINK(v13, f13) LINK(v12, f12) LINK(v12, f11)
+    LINK(mesh, fms) LINK(placed, fmp) LINK(v13, f13) LINK(v12 && !v13 && dyn_ren_ext, fdr) LINK(v12, f12) LINK(v12, f11)
 #undef LINK
     f2.pNext = chain;
     if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(pd, &f2);
@@ -216,6 +243,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
         B("drawIndirectCount", f12.drawIndirectCount)
     }
     if (v13) { B("dynamicRendering", f13.dynamicRendering) B("synchronization2", f13.synchronization2) B("subgroupSizeControl", f13.subgroupSizeControl) }
+    else if (v12 && dyn_ren_ext) { B("dynamicRendering", fdr.dynamicRendering) }
     if (placed) B("memoryMapPlaced", fmp.memoryMapPlaced)
     if (placed_hidden) B("memoryMapPlaced", 1)
     if (mesh) { B("meshShader", fms.meshShader) B("taskShader", fms.taskShader) }
